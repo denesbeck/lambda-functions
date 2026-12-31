@@ -5,14 +5,14 @@ A GitHub Actions CI/CD pipeline for deploying AWS Lambda functions and layers ac
 ## Features 🚀
 
 - **Multi-region deployments** via matrix strategy (`us-east-1`, `eu-central-1`)
-- **Hash-based change detection** -- only deploys functions whose code or config has changed (SHA-256 hashes persisted to S3)
-- **Independent code and config tracking** -- a config-only change updates configuration without redeploying code
+- **Hash-based change detection** -- only deploys functions that differ from what their alias last received (SHA-256 hash per alias in S3)
+- **Self-contained deploys** -- a change to code or config deploys both, because all branches share `$LATEST`
 - **Branch-to-alias mapping** -- `main` -> `prod`, `release/*` -> `staging`, `test/*` -> `test`, `feature/*` -> `dev`
 - **Lambda versioning** -- every deploy publishes a new version and updates the alias
 - **Layer change detection** -- layers are only redeployed when their source files change (`git diff`)
-- **Multi-runtime support** -- Node.js, Python, Go, Ruby
+- **Layer types** -- Node.js and Python, with every dependency pinned
 - **Validation gate** -- ShellCheck linting must pass before deploy
-- **Concurrency control** -- prevents simultaneous deploys to the same branch
+- **Concurrency control** -- deploys run one at a time across all branches
 - **OIDC authentication** -- keyless AWS access via GitHub Actions OIDC federation
 - **Structured JSON logging** -- all Lambda functions output JSON logs for CloudWatch Insights
 
@@ -26,13 +26,16 @@ push to main, test/**, release/** or feature/**
     (ShellCheck)
         |
         v
+    package-layers  (no AWS access: package code can run here)
+        |
+        v
     deploy-layers  (matrix: us-east-1, eu-central-1)
         |
         v
     deploy-functions  (matrix: us-east-1, eu-central-1)
         |
         v
-    upload hashes to S3
+    (stores each hash in S3)
 ```
 
 ## Directory Structure 📁
@@ -46,13 +49,12 @@ functions/
       package.json (optional)
 layers/
   <layer-name>/
-    package.json | requirements.txt
+    package.json + package-lock.json | requirements.txt
     config.json
 scripts/
   expand-config.sh          # Parses config.json into shell variables
-  generate-function-hashes.sh  # SHA-256 hashing for change detection
   get-alias.sh              # Maps git branch to Lambda alias
-  install-packages.sh       # Multi-runtime package installer
+  install-packages.sh       # Installs layer packages (node, pip)
 ```
 
 ## Function `config.json` ⚙️
@@ -94,8 +96,16 @@ unique across apps.
 |-------|-------------|
 | `name` | Lambda layer name |
 | `description` | Layer description |
-| `type` | Package type: `node`, `pip`, `golang`, `ruby` |
+| `type` | Package type: `node`, `pip` |
 | `runtimes` | Compatible Lambda runtimes |
+
+Python layers need exactly one runtime and a fully hashed `requirements.txt`, for example
+from `pip-compile --generate-hashes`. Only prebuilt x86_64 wheels are installed.
+Node layers are installed without running npm install scripts.
+
+Changed layers are found by comparing with the previous push, so the next push does not
+retry a failed layer deploy. Re-run the failed run only if nothing newer was pushed,
+because a re-run deploys its old commit. Otherwise push a new change to the layer.
 
 ## Alias Strategy 👾 
 
@@ -104,7 +114,7 @@ unique across apps.
 | `main` | `prod` | Production |
 | `release/*` | `staging` | Pre-production |
 | `test/*` | `test` | Testing |
-| `feature/*` or other | `dev` | Development |
+| `feature/*` | `dev` | Development |
 
 ## Deployment Artifacts 📦 
 
@@ -128,7 +138,7 @@ These are configured as GitHub Actions environment variables/secrets per region:
 
 ## Authentication 🔐
 
-Authentication is handled via [GitHub OIDC federation](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services) -- no long-lived AWS credentials are stored in GitHub. The workflow assumes an IAM role (`GitHubActionsDeployRole`) scoped to this repository.
+Authentication is handled via [GitHub OIDC federation](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services) -- no long-lived AWS credentials are stored in GitHub. The workflow assumes an IAM role (`lambda-functions/GitHubActionsDeployRole`) scoped to this repository.
 
 Infrastructure (IAM roles, S3 buckets, Lambda function shells) is managed in a separate Terraform repository.
 
@@ -137,5 +147,6 @@ Infrastructure (IAM roles, S3 buckets, Lambda function shells) is managed in a s
 1. Create `functions/<app-name>/<function-name>/` with your handler code — the
    kebab-case directory name maps to the function name defined in Terraform
 2. Add a `config.json` with `layers` (empty list if none)
-3. Ensure the Lambda function and IAM role exist in AWS (managed via Terraform)
+3. Apply the Terraform for the Lambda function and IAM role first -- a missing function
+   fails the deploy
 4. Push to a recognized branch (`main`, `test/*`, `release/*`, `feature/*`) -- the pipeline handles the rest
