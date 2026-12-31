@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DEPLOY_ROLE: lambda-functions/GitHubActionsDeployRole
+
 concurrency:
   group: deploy-${{ github.ref_name }}
   cancel-in-progress: false
@@ -136,7 +139,7 @@ jobs:
         if: steps.layer_dirs.outputs.dirs != ''
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/GitHubActionsDeployRole
+          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/${{ env.DEPLOY_ROLE }}
           aws-region: ${{ matrix.region }}
 
       - name: Upload and publish layers
@@ -219,7 +222,7 @@ jobs:
       - name: Set up AWS credentials
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/GitHubActionsDeployRole
+          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/${{ env.DEPLOY_ROLE }}
           aws-region: ${{ matrix.region }}
 
       - name: Download previous hash files from S3
