@@ -11,14 +11,19 @@ on:
 permissions:
   contents: read
 
+env:
+  DEPLOY_ROLE: lambda-functions/GitHubActionsDeployRole
+
+# One queue for all branches: they share each function's $LATEST.
 concurrency:
-  group: deploy-${{ github.ref_name }}
-  cancel-in-progress: false
+  group: deploy
+  queue: max
 
 # Actions pinned to SHAs; Dependabot keeps them current.
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -29,27 +34,15 @@ jobs:
           scandir: scripts
           severity: warning
 
-  deploy-layers:
+  # Packages can run code while they install, so this job must never get
+  # id-token: write or an environment. With either, that code could reach AWS.
+  package-layers:
     needs: validate
-    # Dependabot runs get the Dependabot secret store, not Actions secrets, so
-    # they cannot authenticate to AWS — and a dependency bump should not deploy.
     if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    strategy:
-      matrix:
-        region: [us-east-1, eu-central-1]
-
-    environment: ${{ matrix.region }}
-
-    env:
-      LAYERS_S3_BUCKET: ${{ vars.LAYERS_S3_BUCKET }}
-      REGION: ${{ matrix.region }}
-      ACCOUNT_NUMBER: ${{ secrets.ACCOUNT_NUMBER }}
-      BRANCH: ${{ github.ref_name }}
-      COMMIT_SHA: ${{ github.sha }}
+    timeout-minutes: 15
+    outputs:
+      dirs: ${{ steps.layer_dirs.outputs.dirs }}
 
     steps:
       - name: Checkout code
@@ -83,6 +76,9 @@ jobs:
             DIRS=$(find . -mindepth 2 -maxdepth 2 -type d -not -path '*/.*' | cut -c 3- | sort -u | awk -F/ '$1 == "layers"')
           fi
 
+          # Skip layers that were deleted.
+          DIRS=$(for dir in $DIRS; do [[ ! -f "$dir/config.json" ]] || echo "$dir"; done)
+
           if [[ -z "$DIRS" ]]; then
             echo "No changed layer directories found. Skipping deployment."
           else
@@ -93,9 +89,6 @@ jobs:
             echo "EOF" >> "$GITHUB_OUTPUT"
           fi
 
-      # Layers are installed and zipped BEFORE AWS credentials exist in the job,
-      # so package-manager lifecycle scripts (npm/pip/bundler) never run with
-      # access to the deploy role's credentials.
       - name: Package layers
         if: steps.layer_dirs.outputs.dirs != ''
         env:
@@ -103,20 +96,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          TIMESTAMP=$(date +%Y%m%d%H%M%S)
-          echo "TIMESTAMP=$TIMESTAMP" >> "$GITHUB_ENV"
+          mkdir packages
 
           while IFS= read -r path; do
             LAYER=$(basename "$path")
-
-            CONFIG_FILE="${path}/config.json"
-            if [[ ! -f "$CONFIG_FILE" ]]; then
-              echo "WARNING: Missing config.json in $path, skipping..." >&2
-              continue
-            fi
-
-            TYPE=$(jq -r .type "$CONFIG_FILE")
-            ZIP_FILE="${LAYER}-${TIMESTAMP}-${COMMIT_SHA}.zip"
+            TYPE=$(jq -r .type "$path/config.json")
 
             echo "::group::Package layer: $LAYER"
 
@@ -125,46 +109,81 @@ jobs:
             ../../scripts/install-packages.sh "$TYPE"
 
             echo "Zipping $path..."
-            zip -r "../../$ZIP_FILE" . > /dev/null
+            zip -r "../../packages/${LAYER}.zip" . > /dev/null
             cd - > /dev/null
 
             echo "::endgroup::"
 
           done <<< "$LAYER_DIRS"
 
-      - name: Set up AWS credentials
+      - name: Store packages
         if: steps.layer_dirs.outputs.dirs != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layers
+          path: packages
+          retention-days: 1
+
+  deploy-layers:
+    needs: package-layers
+    # Dependabot runs get the Dependabot secret store, not Actions secrets, so
+    # they cannot authenticate to AWS — and a dependency bump should not deploy.
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      matrix:
+        region: [us-east-1, eu-central-1]
+
+    environment: ${{ matrix.region }}
+
+    env:
+      LAYERS_S3_BUCKET: ${{ vars.LAYERS_S3_BUCKET }}
+      REGION: ${{ matrix.region }}
+      ACCOUNT_NUMBER: ${{ secrets.ACCOUNT_NUMBER }}
+      BRANCH: ${{ github.ref_name }}
+      COMMIT_SHA: ${{ github.sha }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download packages
+        if: needs.package-layers.outputs.dirs != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: layers
+          path: packages
+
+      - name: Set up AWS credentials
+        if: needs.package-layers.outputs.dirs != ''
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/GitHubActionsDeployRole
+          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/${{ env.DEPLOY_ROLE }}
           aws-region: ${{ matrix.region }}
 
       - name: Upload and publish layers
-        if: steps.layer_dirs.outputs.dirs != ''
+        if: needs.package-layers.outputs.dirs != ''
         env:
-          LAYER_DIRS: ${{ steps.layer_dirs.outputs.dirs }}
+          LAYER_DIRS: ${{ needs.package-layers.outputs.dirs }}
         run: |
           set -euo pipefail
 
+          TIMESTAMP=$(date +%Y%m%d%H%M%S)
+
           while IFS= read -r path; do
             LAYER=$(basename "$path")
-
             CONFIG_FILE="${path}/config.json"
-            if [[ ! -f "$CONFIG_FILE" ]]; then
-              continue
-            fi
 
             LAYER_NAME=$(jq -r .name "$CONFIG_FILE")
             DESCRIPTION=$(jq -r .description "$CONFIG_FILE")
             COMPATIBLE_RUNTIMES=$(jq -r '.runtimes | join(" ")' "$CONFIG_FILE")
 
-            ZIP_FILE="${LAYER}-${TIMESTAMP}-${COMMIT_SHA}.zip"
-            S3_KEY="${LAYER}/${ZIP_FILE}"
-
-            if [[ ! -f "$ZIP_FILE" ]]; then
-              echo "WARNING: No package for $path, skipping..." >&2
-              continue
-            fi
+            ZIP_FILE="packages/${LAYER}.zip"
+            S3_KEY="${LAYER}/${LAYER}-${TIMESTAMP}-${COMMIT_SHA}.zip"
 
             echo "::group::Deploy layer: $LAYER_NAME"
 
@@ -184,7 +203,6 @@ jobs:
 
             echo "Published version $VERSION of $LAYER_NAME"
 
-            rm "$ZIP_FILE"
             echo "::endgroup::"
 
           done <<< "$LAYER_DIRS"
@@ -193,6 +211,7 @@ jobs:
     needs: [validate, deploy-layers]
     if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       id-token: write
       contents: read
@@ -219,20 +238,8 @@ jobs:
       - name: Set up AWS credentials
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/GitHubActionsDeployRole
+          role-to-assume: arn:aws:iam::${{ secrets.ACCOUNT_NUMBER }}:role/${{ env.DEPLOY_ROLE }}
           aws-region: ${{ matrix.region }}
-
-      - name: Download previous hash files from S3
-        run: |
-          mkdir -p .hash-cache
-          find functions -mindepth 2 -maxdepth 2 -type d | while read -r func_dir; do
-            APP=$(basename "$(dirname "$func_dir")")
-            FUNC=$(basename "$func_dir")
-            TARGET=".hash-cache/functions/$APP/$FUNC"
-            mkdir -p "$TARGET"
-            aws s3 cp --region "$REGION" "s3://${HASHES_S3_BUCKET}/functions/$BRANCH/$APP-$FUNC.code.hash" "$TARGET/.code.hash" || true
-            aws s3 cp --region "$REGION" "s3://${HASHES_S3_BUCKET}/functions/$BRANCH/$APP-$FUNC.config.hash" "$TARGET/.config.hash" || true
-          done
 
       - name: Get Lambda directories
         id: function_dirs
@@ -250,9 +257,6 @@ jobs:
             echo "$DIRS" >> "$GITHUB_OUTPUT"
             echo "EOF" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Generate code and config hashes
-        run: bash ./scripts/generate-function-hashes.sh
 
       - name: Deploy Lambda functions
         if: steps.function_dirs.outputs.dirs != ''
@@ -280,105 +284,64 @@ jobs:
 
             source ./scripts/expand-config.sh "$CONFIG_FILE"
 
-            CODE_HASH_FILE="$path/.code.hash"
-            CONFIG_HASH_FILE="$path/.config.hash"
-            LAST_HASH_PATH=".hash-cache/$path/.code.hash"
-            LAST_CONFIG_HASH_FILE=".hash-cache/$path/.config.hash"
-            DEPLOY_CODE=false
-            UPDATE_CONFIG=false
+            HASH=$(find "$path" -type f -exec sha256sum {} + | sort | sha256sum | cut -d' ' -f1)
+            HASH_URI="s3://${HASHES_S3_BUCKET}/functions/${DEPLOY_ALIAS}/${APP}-${LAMBDA}.hash"
+            LAST_HASH=$(aws s3 cp --region "$REGION" "$HASH_URI" - || true)
 
-            if [[ ! -f "$LAST_HASH_PATH" ]]; then
-              echo "No previous code hash — will deploy"
-              DEPLOY_CODE=true
-            else
-              CURRENT_HASH=$(cat "$CODE_HASH_FILE")
-              LAST_HASH=$(cat "$LAST_HASH_PATH")
-
-              if [[ "$CURRENT_HASH" != "$LAST_HASH" ]]; then
-                echo "Hash changed — will deploy"
-                DEPLOY_CODE=true
-              else
-                echo "Code unchanged — skipping zip and version publish"
-              fi
-            fi
-
-            if [[ ! -f "$LAST_CONFIG_HASH_FILE" ]]; then
-              echo "No previous config hash — will update config"
-              UPDATE_CONFIG=true
-            else
-              CURRENT_CONFIG_HASH=$(cat "$CONFIG_HASH_FILE")
-              LAST_CONFIG_HASH=$(cat "$LAST_CONFIG_HASH_FILE")
-              if [[ "$CURRENT_CONFIG_HASH" != "$LAST_CONFIG_HASH" ]]; then
-                echo "Config hash changed — will update config"
-                UPDATE_CONFIG=true
-              else
-                echo "Config unchanged — skipping config update"
-              fi
-            fi
-
-            if [[ "$DEPLOY_CODE" != true && "$UPDATE_CONFIG" != true ]]; then
+            if [[ "$HASH" == "$LAST_HASH" ]]; then
+              echo "Unchanged — skipping"
               echo "::endgroup::"
               continue
             fi
 
-            echo "Checking if Lambda function ${FUNCTION_NAME} exists..."
-            if ! aws lambda get-function --function-name "$FUNCTION_NAME" --region "$REGION" >/dev/null 2>&1; then
-              # Drop the local hash files so they are not uploaded — otherwise
-              # the next push would see "unchanged" and never deploy.
-              echo "ERROR: Lambda function ${FUNCTION_NAME} does not exist, skipping..." >&2
-              rm -f "$CODE_HASH_FILE" "$CONFIG_HASH_FILE"
-              echo "::endgroup::"
-              continue
+            # Forget the old hash first, so a deploy that dies halfway is retried
+            # even if the next push reverts to the old code.
+            echo "deploying" | aws s3 cp --region "$REGION" - "$HASH_URI"
+
+            # Set both code and layers: $LATEST may hold another branch's deploy.
+            ZIP_FILE="${APP}-${LAMBDA}-${TIMESTAMP}-${COMMIT_SHA}.zip"
+            S3_KEY="${APP}/${LAMBDA}/${ZIP_FILE}"
+
+            echo "Zipping $path to $ZIP_FILE"
+            cd "$path"
+            zip -r "../../../$ZIP_FILE" . -x "config.json" > /dev/null
+            cd - > /dev/null
+
+            echo "Uploading to s3://${FUNCTIONS_S3_BUCKET}/${S3_KEY}"
+            aws s3 cp --region "$REGION" "$ZIP_FILE" "s3://${FUNCTIONS_S3_BUCKET}/${S3_KEY}"
+
+            echo "Updating Lambda ${FUNCTION_NAME}..."
+            aws lambda update-function-code \
+              --function-name "$FUNCTION_NAME" \
+              --s3-bucket "$FUNCTIONS_S3_BUCKET" \
+              --s3-key "$S3_KEY" \
+              --region "$REGION" > /dev/null
+
+            aws lambda wait function-updated \
+              --function-name "$FUNCTION_NAME" \
+              --region "$REGION"
+
+            rm "$ZIP_FILE"
+
+            # NOTE: layers only; runtime, handler, role and the rest of the
+            # function configuration are owned by Terraform. Output is dropped
+            # because it includes environment variables and these logs are public.
+            echo "Updating layers for ${FUNCTION_NAME}..."
+            if [[ -n "$LAYERS" ]]; then
+              aws lambda update-function-configuration \
+                --function-name "$FUNCTION_NAME" \
+                --layers $LAYERS \
+                --region "$REGION" > /dev/null
+            else
+              aws lambda update-function-configuration \
+                --cli-input-json "{\"FunctionName\": \"${FUNCTION_NAME}\", \"Layers\": []}" \
+                --region "$REGION" > /dev/null
             fi
 
-            if [[ "$DEPLOY_CODE" == true ]]; then
-              ZIP_FILE="${APP}-${LAMBDA}-${TIMESTAMP}-${COMMIT_SHA}.zip"
-              S3_KEY="${APP}/${LAMBDA}/${ZIP_FILE}"
+            aws lambda wait function-updated \
+              --function-name "$FUNCTION_NAME" \
+              --region "$REGION"
 
-              echo "Zipping $path to $ZIP_FILE"
-              cd "$path"
-              zip -r "../../../$ZIP_FILE" . -x "config.json" -x ".code.hash" -x ".config.hash" > /dev/null
-              cd - > /dev/null
-
-              echo "Uploading to s3://${FUNCTIONS_S3_BUCKET}/${S3_KEY}"
-              aws s3 cp --region "$REGION" "$ZIP_FILE" "s3://${FUNCTIONS_S3_BUCKET}/${S3_KEY}"
-
-              echo "Updating Lambda ${FUNCTION_NAME}..."
-              aws lambda update-function-code \
-                --function-name "$FUNCTION_NAME" \
-                --s3-bucket "$FUNCTIONS_S3_BUCKET" \
-                --s3-key "$S3_KEY" \
-                --region "$REGION"
-
-              aws lambda wait function-updated \
-                --function-name "$FUNCTION_NAME" \
-                --region "$REGION"
-
-              rm "$ZIP_FILE"
-            fi
-
-            if [[ "$UPDATE_CONFIG" == true ]]; then
-              # NOTE: layers only; runtime, handler, role and the rest of the
-              # function configuration are owned by Terraform.
-              echo "Updating layers for ${FUNCTION_NAME}..."
-              if [[ -n "$LAYERS" ]]; then
-                aws lambda update-function-configuration \
-                  --function-name "$FUNCTION_NAME" \
-                  --layers $LAYERS \
-                  --region "$REGION"
-              else
-                aws lambda update-function-configuration \
-                  --cli-input-json "{\"FunctionName\": \"${FUNCTION_NAME}\", \"Layers\": []}" \
-                  --region "$REGION"
-              fi
-
-              aws lambda wait function-updated \
-                --function-name "$FUNCTION_NAME" \
-                --region "$REGION"
-            fi
-
-            # Publish and realias on config-only changes too, so layer updates
-            # reach the aliased version and not just $LATEST.
             echo "Publishing new version for ${FUNCTION_NAME}..."
             VERSION=$(aws lambda publish-version \
               --function-name "$FUNCTION_NAME" \
@@ -388,26 +351,27 @@ jobs:
 
             echo "Published version $VERSION"
 
-            echo "Updating or creating alias '$DEPLOY_ALIAS'..."
-            aws lambda update-alias \
+            echo "Pointing alias '$DEPLOY_ALIAS' at version $VERSION..."
+            if ERR=$(aws lambda get-alias \
               --function-name "$FUNCTION_NAME" \
               --name "$DEPLOY_ALIAS" \
-              --function-version "$VERSION" \
-              --region "$REGION" || \
-            aws lambda create-alias \
-              --function-name "$FUNCTION_NAME" \
-              --name "$DEPLOY_ALIAS" \
-              --function-version "$VERSION" \
-              --region "$REGION"
+              --region "$REGION" 2>&1 >/dev/null); then
+              aws lambda update-alias \
+                --function-name "$FUNCTION_NAME" \
+                --name "$DEPLOY_ALIAS" \
+                --function-version "$VERSION" \
+                --region "$REGION"
+            elif [[ "$ERR" != *ResourceNotFoundException* ]]; then
+              echo "$ERR" >&2
+              exit 1
+            else
+              aws lambda create-alias \
+                --function-name "$FUNCTION_NAME" \
+                --name "$DEPLOY_ALIAS" \
+                --function-version "$VERSION" \
+                --region "$REGION"
+            fi
 
+            echo "$HASH" | aws s3 cp --region "$REGION" - "$HASH_URI"
             echo "::endgroup::"
           done <<< "$FUNCTION_DIRS"
-
-      - name: Upload updated hash files to S3
-        run: |
-          find functions -type f \( -name ".code.hash" -o -name ".config.hash" \) | while read -r file; do
-            APP=$(basename "$(dirname "$(dirname "$file")")")
-            FUNC=$(basename "$(dirname "$file")")
-            NAME=$(basename "$file")
-            aws s3 cp "$file" "s3://${HASHES_S3_BUCKET}/functions/$BRANCH/$APP-$FUNC$NAME"
-          done
